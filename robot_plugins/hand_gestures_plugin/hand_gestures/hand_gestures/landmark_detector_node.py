@@ -3,6 +3,7 @@ from typing import Any, Optional
 import os
 
 from hand_gestures.models.mp_model import MediaPipeGesturesRecognizer
+from hand_gestures.image_enhancement import LowContrastEnhancer
 
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"  # Suppress TensorFlow logging
 import rclpy
@@ -32,6 +33,12 @@ class LandmarkDetectorNode(PluginNode):
         - num_hands (int): Maximum number of hands to detect [default: 2]
         - min_detection_confidence (float): Minimum confidence to detect a hand [default: 0.5]
         - min_tracking_confidence (float): Minimum confidence to track a hand [default: 0.5]
+        - enhance_on_miss (bool): If no hand is found, retry on a contrast-enhanced
+          copy of the frame (helps backlit / low-light scenes) [default: false]
+        - enhance_clahe_clip_limit (float): CLAHE contrast limit [default: 2.5]
+        - enhance_clahe_tile_size (int): CLAHE tiles per side [default: 8]
+        - enhance_min_gamma (float): Strongest shadow lift, in (0, 1] [default: 0.4]
+        - enhance_denoise (bool): Denoise before enhancing (slower) [default: false]
     """
 
     img_input_topic: str = "/camera/image_raw"
@@ -44,6 +51,14 @@ class LandmarkDetectorNode(PluginNode):
     num_hands: int = 2
     min_detection_confidence: float = 0.5
     min_tracking_confidence: float = 0.5
+
+    # Low-contrast enhancement parameters (disabled by default)
+    enhance_on_miss: bool = False
+    enhance_clahe_clip_limit: float = 2.5
+    enhance_clahe_tile_size: int = 8
+    enhance_min_gamma: float = 0.4
+    enhance_denoise: bool = False
+    enhancer: Optional[LowContrastEnhancer] = None
 
     def __init__(self, node_name: str) -> None:
         super().__init__(node_name)
@@ -68,9 +83,16 @@ class LandmarkDetectorNode(PluginNode):
             min_track_conf=self.min_tracking_confidence,
         )
 
-        self.prev_image_msg = None
+        if self.enhance_on_miss:
+            self.enhancer = LowContrastEnhancer(
+                clahe_clip_limit=self.enhance_clahe_clip_limit,
+                clahe_tile_size=self.enhance_clahe_tile_size,
+                min_gamma=self.enhance_min_gamma,
+                denoise=self.enhance_denoise,
+            )
+            self.get_logger().info("Low-contrast enhancement fallback enabled")
 
-        
+        self.prev_image_msg = None
 
     def load_parameters(self) -> None:
         self.declare_parameter("img_input_topic", self.img_input_topic)
@@ -101,6 +123,34 @@ class LandmarkDetectorNode(PluginNode):
             .double_value
         )
 
+        self.declare_parameter("enhance_on_miss", self.enhance_on_miss)
+        self.declare_parameter(
+            "enhance_clahe_clip_limit", self.enhance_clahe_clip_limit
+        )
+        self.declare_parameter("enhance_clahe_tile_size", self.enhance_clahe_tile_size)
+        self.declare_parameter("enhance_min_gamma", self.enhance_min_gamma)
+        self.declare_parameter("enhance_denoise", self.enhance_denoise)
+
+        self.enhance_on_miss = (
+            self.get_parameter("enhance_on_miss").get_parameter_value().bool_value
+        )
+        self.enhance_clahe_clip_limit = (
+            self.get_parameter("enhance_clahe_clip_limit")
+            .get_parameter_value()
+            .double_value
+        )
+        self.enhance_clahe_tile_size = (
+            self.get_parameter("enhance_clahe_tile_size")
+            .get_parameter_value()
+            .integer_value
+        )
+        self.enhance_min_gamma = (
+            self.get_parameter("enhance_min_gamma").get_parameter_value().double_value
+        )
+        self.enhance_denoise = (
+            self.get_parameter("enhance_denoise").get_parameter_value().bool_value
+        )
+
     def img_input_callback(self, msg: Image) -> None:
         self.get_logger().debug("Received image")
         self.received_image_msg = msg
@@ -117,7 +167,12 @@ class LandmarkDetectorNode(PluginNode):
 
         img = self.bridge.imgmsg_to_cv2(self.received_image_msg, "rgb8")
 
-        msg = helpers.serialize_gesture_recognizer_result(self.model.predict(img))
+        result = self.model.predict(img)
+        if self.enhancer is not None and not result.hand_landmarks:
+            self.get_logger().debug("No hand found, retrying on enhanced frame")
+            result = self.model.predict(self.enhancer.enhance(img))
+
+        msg = helpers.serialize_gesture_recognizer_result(result)
 
         if msg is None:
             return
